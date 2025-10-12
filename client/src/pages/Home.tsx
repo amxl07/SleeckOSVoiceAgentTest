@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import Header from '@/components/Header';
 import Hero from '@/components/Hero';
 import Video from '@/components/Video';
-import LiveVoiceAgentDemo from '@/components/LiveVoiceAgentDemo';
+import VapiVoiceAgent from '@/components/VapiVoiceAgent';
 import Services from '@/components/Services';
 import Process from '@/components/Process';
 import Testimonials from '@/components/Testimonials';
@@ -106,7 +106,7 @@ export default function Home() {
                 Book a call using our intelligent voice agent that understands natural speech and guides you through the booking process.
               </p>
             </div>
-            <LiveVoiceAgentDemo />
+            <VapiVoiceAgent />
           </div>
         </section>
         <Services />

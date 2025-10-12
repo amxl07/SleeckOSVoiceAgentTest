@@ -5,6 +5,7 @@ import { storage } from "./storage";
 import OpenAI from "openai";
 import Groq from "groq-sdk";
 import { AssemblyAI } from "assemblyai";
+import rateLimit from "express-rate-limit";
 import {
   voiceAgentRequestSchema,
   voiceAgentResponseSchema,
@@ -23,6 +24,48 @@ import {
 
 // In-memory session storage
 const sessions: Map<string, VoiceAgentSession> = new Map();
+
+// ============================================================================
+// TIME SLOT CACHE - Cache available time slots to reduce database queries
+// ============================================================================
+
+interface TimeSlotCacheEntry {
+  slots: string[];
+  cachedAt: number;
+  expiresAt: number;
+}
+
+// Cache time slots for 2 minutes (120000ms)
+const TIME_SLOT_CACHE = new Map<string, TimeSlotCacheEntry>();
+const TIME_SLOT_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
+
+function getCachedTimeSlots(dateKey: string): string[] | null {
+  const cached = TIME_SLOT_CACHE.get(dateKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    console.log(`✅ Time slot cache HIT for ${dateKey}`);
+    return cached.slots;
+  }
+  if (cached) {
+    TIME_SLOT_CACHE.delete(dateKey); // Remove expired entry
+  }
+  console.log(`❌ Time slot cache MISS for ${dateKey}`);
+  return null;
+}
+
+function cacheTimeSlots(dateKey: string, slots: string[]): void {
+  const now = Date.now();
+  TIME_SLOT_CACHE.set(dateKey, {
+    slots,
+    cachedAt: now,
+    expiresAt: now + TIME_SLOT_CACHE_TTL,
+  });
+  console.log(`💾 Cached ${slots.length} time slots for ${dateKey} (TTL: 2min)`);
+}
+
+function invalidateTimeSlotsCache(dateKey: string): void {
+  TIME_SLOT_CACHE.delete(dateKey);
+  console.log(`🗑️ Invalidated time slot cache for ${dateKey}`);
+}
 
 // System prompt constant (shared across all voice agent calls)
 const VOICE_AGENT_SYSTEM_PROMPT = `You are SleeckOS Agent, a polite and helpful voice booking assistant. Your goal is to collect the following information from users who want to book a call:
@@ -56,16 +99,17 @@ Instructions:
 Start by greeting the user and asking for their name. Remember: respond ONLY with valid JSON.`;
 
 // Initialize Groq client (primary) and OpenAI client (fallback)
-const groq = new Groq({
+// NOTE: Only needed for legacy voice agent (deprecated - use VAPI instead)
+const groq = process.env.GROQ_API_KEY ? new Groq({
   apiKey: process.env.GROQ_API_KEY,
-});
+}) : null;
 
-const openai = new OpenAI({
+const openai = process.env.OPENAI_API_KEY ? new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
-});
+}) : null;
 
-// Initialize ElevenLabs client
-const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
+// Initialize ElevenLabs client (deprecated - VAPI handles TTS now)
+const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || null;
 
 // ============================================================================
 // TTS CACHE SYSTEM - Pre-generated audio for common phrases
@@ -199,8 +243,8 @@ async function generateTTSInternal(text: string): Promise<string | undefined> {
   }
 }
 
-// Initialize AssemblyAI client for token generation
-const ASSEMBLYAI_API_KEY = process.env.ASSEMBLYAI_API_KEY;
+// Initialize AssemblyAI client for token generation (deprecated - VAPI handles STT now)
+const ASSEMBLYAI_API_KEY = process.env.ASSEMBLYAI_API_KEY || null;
 let assemblyAIClient: AssemblyAI | null = null;
 
 if (ASSEMBLYAI_API_KEY) {
@@ -244,10 +288,22 @@ function addUserMessage(session: VoiceAgentSession, text: string, final: boolean
 
 // Add time slot context to messages
 async function addTimeSlotContext(session: VoiceAgentSession, messagesWithContext: any[]): Promise<void> {
-  if (session.collectedData.name && session.collectedData.email && !session.collectedData.meetingPreference && !session.collectedData.userPreferredTime) {
+  if (session.collectedData.name && !session.collectedData.meetingPreference && !session.collectedData.userPreferredTime) {
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
-    const availableSlots = await storage.getAvailableTimeSlots(tomorrow);
+
+    // Create cache key based on date
+    const dateKey = tomorrow.toISOString().split('T')[0]; // YYYY-MM-DD format
+
+    // Try to get cached time slots first
+    let availableSlots = getCachedTimeSlots(dateKey);
+
+    if (!availableSlots) {
+      // Cache miss - fetch from database
+      availableSlots = await storage.getAvailableTimeSlots(tomorrow);
+      // Cache the result for 2 minutes
+      cacheTimeSlots(dateKey, availableSlots);
+    }
 
     const rejectedSlots = session.collectedData.rejectedSlots || [];
     const nonRejectedSlots = availableSlots.filter(slot => !rejectedSlots.includes(slot));
@@ -476,7 +532,12 @@ async function generateTTS(text: string): Promise<string | undefined> {
 }
 
 // Helper function for LLM calls with Groq primary and OpenAI fallback
+// NOTE: Deprecated - VAPI handles LLM now
 async function createChatCompletion(messages: any[]) {
+  if (!groq && !openai) {
+    throw new Error("No LLM provider configured. Using VAPI voice agent instead.");
+  }
+
   const baseParams = {
     messages,
     temperature: 0.7,
@@ -486,22 +547,26 @@ async function createChatCompletion(messages: any[]) {
 
   try {
     // Try Groq first (much faster)
-    console.log("Attempting Groq LLM call...");
-    const groqCompletion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant",
-      ...baseParams,
-    });
+    if (groq) {
+      console.log("Attempting Groq LLM call...");
+      const groqCompletion = await groq.chat.completions.create({
+        model: "llama-3.1-8b-instant",
+        ...baseParams,
+      });
 
-    console.log("✅ Groq call successful");
-    return {
-      content: groqCompletion.choices[0]?.message?.content,
-      provider: "groq"
-    };
+      console.log("✅ Groq call successful");
+      return {
+        content: groqCompletion.choices[0]?.message?.content,
+        provider: "groq"
+      };
+    }
   } catch (groqError) {
     console.warn("⚠️ Groq call failed, falling back to OpenAI:", groqError);
+  }
 
-    try {
-      // Fallback to OpenAI
+  try {
+    // Fallback to OpenAI
+    if (openai) {
       console.log("Attempting OpenAI fallback...");
       const openaiCompletion = await openai.chat.completions.create({
         model: "gpt-4o-mini",
@@ -513,11 +578,12 @@ async function createChatCompletion(messages: any[]) {
         content: openaiCompletion.choices[0]?.message?.content,
         provider: "openai"
       };
-    } catch (openaiError) {
-      console.error("❌ Both Groq and OpenAI failed:", openaiError);
-      throw new Error("Both LLM providers failed");
     }
+  } catch (openaiError) {
+    console.error("❌ OpenAI failed:", openaiError);
   }
+
+  throw new Error("No LLM provider available. Please use VAPI voice agent.");
 }
 
 // ============================================================================
@@ -554,6 +620,52 @@ async function processVoiceAgentRequest(requestData: VoiceAgentRequest): Promise
 
   // Generate TTS audio
   const audioUrl = await generateTTS(parsedResponse.replyText);
+
+  // Auto-save booking to database when ready
+  if (parsedResponse.readyToBook && session.collectedData.name && session.collectedData.email && session.collectedData.meetingPreference) {
+    try {
+      // Parse meeting time from collected data
+      const meetingTime = new Date();
+      meetingTime.setDate(meetingTime.getDate() + 1); // Tomorrow
+
+      // Try to parse the time from meetingPreference
+      const timeMatch = session.collectedData.meetingPreference.match(/(\d+)\s*(am|pm)/i);
+      if (timeMatch) {
+        let hours = parseInt(timeMatch[1]);
+        const ampm = timeMatch[2].toLowerCase();
+        if (ampm === 'pm' && hours !== 12) hours += 12;
+        if (ampm === 'am' && hours === 12) hours = 0;
+        meetingTime.setHours(hours, 0, 0, 0);
+      } else {
+        meetingTime.setHours(14, 0, 0, 0); // Default to 2 PM
+      }
+
+      // Detect user timezone
+      const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+      // Save to database
+      const booking = await storage.createBooking({
+        name: session.collectedData.name,
+        email: session.collectedData.email,
+        meetingTime: meetingTime,
+        timezone: userTimezone
+      });
+
+      // Invalidate time slot cache
+      const dateKey = meetingTime.toISOString().split('T')[0];
+      invalidateTimeSlotsCache(dateKey);
+
+      console.log(`✅ AUTO-SAVED BOOKING: ${booking.id} for ${session.collectedData.name} at ${meetingTime} (${userTimezone})`);
+
+    } catch (error: any) {
+      // Check for double-booking
+      if (error.code === '23505' || error.message?.includes('unique')) {
+        console.error('❌ Double-booking prevented during auto-save');
+      } else {
+        console.error('❌ Failed to auto-save booking:', error);
+      }
+    }
+  }
 
   // Build final response
   const finalResponse = {
@@ -792,22 +904,211 @@ function isValidEmail(email: string): boolean {
   return true;
 }
 
+// ============================================================================
+// VAPI WEBHOOK HANDLER - Receives booking data from n8n → VAPI
+// ============================================================================
+
+interface VapiWebhookPayload {
+  action: 'check-availability' | 'book' | 'reschedule' | 'cancel';
+  meeting_type: string;
+  name: string;
+  email: string;
+  scheduled_datetime?: string; // ISO datetime in user's timezone
+  requested_date?: string; // YYYY-MM-DD
+  timezone?: string;
+  duration?: string;
+  notes?: string;
+}
+
 export async function registerRoutes(app: Express): Promise<Server> {
-  // Pre-generate TTS cache on startup for instant responses
-  console.log('🔄 Pre-generating TTS cache...');
-  const cacheStartTime = Date.now();
-  await preGenerateTTSCache();
-  const cacheEndTime = Date.now();
-  console.log(`✅ TTS cache pre-generated: ${TTS_CACHE.size} phrases in ${cacheEndTime - cacheStartTime}ms`);
+  // Skip TTS cache pre-generation (VAPI handles TTS now)
+  console.log('✅ Using VAPI for voice agent - skipping TTS cache');
 
-  // put application routes here
-  // prefix all routes with /api
+  // ============================================================================
+  // RATE LIMITING - Prevent abuse and protect API endpoints
+  // ============================================================================
 
-  // use storage to perform CRUD operations on the storage interface
-  // e.g. storage.insertUser(user) or storage.getUserByUsername(username)
+  // General API rate limiter: 100 requests per 15 minutes per IP
+  const generalLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 100, // Limit each IP to 100 requests per windowMs
+    message: 'Too many requests from this IP, please try again later.',
+    standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
+    legacyHeaders: false, // Disable the `X-RateLimit-*` headers
+  });
 
-  // Voice Agent endpoint (HTTP)
-  app.post("/api/agent", async (req, res) => {
+  // Voice Agent limiter: 30 requests per minute (conversational)
+  const voiceAgentLimiter = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 30, // 30 requests per minute (reasonable for conversation)
+    message: 'Too many voice agent requests. Please slow down.',
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // TTS limiter: 60 requests per minute
+  const ttsLimiter = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 60,
+    message: 'Too many TTS requests. Please slow down.',
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // Booking limiter: 5 bookings per hour (prevent spam bookings)
+  const bookingLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000, // 1 hour
+    max: 5,
+    message: 'Too many booking attempts. Please try again later.',
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // AssemblyAI token limiter: 10 tokens per hour
+  const assemblyAITokenLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000, // 1 hour
+    max: 10,
+    message: 'Too many token requests. Please try again later.',
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // Apply general rate limiting to all /api routes
+  app.use('/api', generalLimiter);
+
+  // ============================================================================
+  // VAPI WEBHOOK ENDPOINT - Receives booking data from n8n
+  // ============================================================================
+  app.post("/api/vapi/webhook", async (req, res) => {
+    try {
+      console.log('📞 VAPI Webhook received:', JSON.stringify(req.body, null, 2));
+
+      const payload = req.body as VapiWebhookPayload;
+
+      // Handle different actions
+      switch (payload.action) {
+        case 'check-availability': {
+          // Check available time slots for the requested date
+          const requestedDate = payload.requested_date ? new Date(payload.requested_date) : new Date();
+          requestedDate.setHours(0, 0, 0, 0);
+
+          const availableSlots = await storage.getAvailableTimeSlots(requestedDate);
+
+          console.log(`✅ Available slots for ${payload.requested_date}:`, availableSlots);
+
+          return res.json({
+            success: true,
+            action: 'check-availability',
+            date: payload.requested_date,
+            available_slots: availableSlots,
+            timezone: payload.timezone || 'UTC'
+          });
+        }
+
+        case 'book': {
+          // Create booking in database
+          if (!payload.scheduled_datetime || !payload.name || !payload.email) {
+            return res.status(400).json({
+              success: false,
+              error: 'Missing required fields: scheduled_datetime, name, email'
+            });
+          }
+
+          const meetingTime = new Date(payload.scheduled_datetime);
+          const timezone = payload.timezone || 'UTC';
+
+          try {
+            const booking = await storage.createBooking({
+              name: payload.name,
+              email: payload.email,
+              meetingTime: meetingTime,
+              timezone: timezone
+            });
+
+            // Invalidate time slot cache
+            const dateKey = meetingTime.toISOString().split('T')[0];
+            invalidateTimeSlotsCache(dateKey);
+
+            console.log(`✅ VAPI Booking created: ${booking.id} for ${payload.name} at ${meetingTime} (${timezone})`);
+
+            // Generate Calendly URL
+            const calendlyBaseLink = process.env.CALENDLY_BASE_LINK;
+            if (!calendlyBaseLink) {
+              throw new Error("CALENDLY_BASE_LINK environment variable not configured");
+            }
+
+            const separator = calendlyBaseLink.includes('?') ? '&' : '?';
+            const formattedTime = meetingTime.toLocaleTimeString('en-US', {
+              hour: 'numeric',
+              minute: '2-digit',
+              hour12: true
+            });
+            const calendlyUrl = `${calendlyBaseLink}${separator}name=${encodeURIComponent(payload.name)}&email=${encodeURIComponent(payload.email)}&time=${encodeURIComponent(formattedTime)}`;
+
+            return res.json({
+              success: true,
+              action: 'book',
+              booking_id: booking.id,
+              scheduled_datetime: meetingTime.toISOString(),
+              calendly_url: calendlyUrl,
+              confirmation_message: `Your discovery call is confirmed for ${meetingTime.toLocaleDateString()} at ${formattedTime}. A confirmation email will be sent to ${payload.email}.`
+            });
+
+          } catch (error: any) {
+            // Check for double-booking
+            if (error.code === '23505' || error.message?.includes('unique')) {
+              console.error('❌ Double-booking prevented');
+              return res.status(409).json({
+                success: false,
+                error: 'Time slot already booked',
+                message: 'This time slot has been taken. Please choose another time.'
+              });
+            }
+            throw error;
+          }
+        }
+
+        case 'reschedule': {
+          // Handle reschedule (future enhancement)
+          console.log('⚠️ Reschedule not yet implemented');
+          return res.status(501).json({
+            success: false,
+            error: 'Reschedule feature not yet implemented'
+          });
+        }
+
+        case 'cancel': {
+          // Handle cancellation (future enhancement)
+          console.log('⚠️ Cancel not yet implemented');
+          return res.status(501).json({
+            success: false,
+            error: 'Cancel feature not yet implemented'
+          });
+        }
+
+        default:
+          return res.status(400).json({
+            success: false,
+            error: `Unknown action: ${payload.action}`
+          });
+      }
+
+    } catch (error) {
+      console.error("VAPI Webhook Error:", error);
+      res.status(500).json({
+        success: false,
+        error: "Internal server error",
+        message: error instanceof Error ? error.message : "Unknown error"
+      });
+    }
+  });
+
+  // ============================================================================
+  // LEGACY ENDPOINTS - Keep for backward compatibility (can be removed later)
+  // ============================================================================
+
+  // Voice Agent endpoint (HTTP) - DEPRECATED: Use VAPI instead
+  app.post("/api/agent", voiceAgentLimiter, async (req, res) => {
     try {
       const validatedData = voiceAgentRequestSchema.parse(req.body);
       const response = await processVoiceAgentRequest(validatedData);
@@ -831,8 +1132,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Booking endpoint 
-  app.post("/api/book", async (req, res) => {
+  // Booking endpoint
+  app.post("/api/book", bookingLimiter, async (req, res) => {
     try {
       const validatedData = bookingRequestSchema.parse(req.body);
       const { name, email } = validatedData;
@@ -879,12 +1180,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
         meetingTime.setHours(12, 30, 0, 0);
       }
       
-      // Save booking to database
-      const booking = await storage.createBooking({
-        name,
-        email,
-        meetingTime: meetingTime
-      });
+      // Detect user timezone (or default to UTC)
+      const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+      // Save booking to database with timezone support
+      let booking;
+      try {
+        booking = await storage.createBooking({
+          name,
+          email,
+          meetingTime: meetingTime,
+          timezone: userTimezone
+        });
+
+        // Invalidate time slot cache for this date
+        const dateKey = meetingTime.toISOString().split('T')[0];
+        invalidateTimeSlotsCache(dateKey);
+        console.log(`✅ Booking created: ${booking.id} at ${meetingTime} (${userTimezone})`);
+
+      } catch (error: any) {
+        // Check if it's a unique constraint violation (double-booking)
+        if (error.code === '23505' || error.message?.includes('unique')) {
+          console.error('❌ Double-booking prevented: Time slot already taken');
+          return res.status(409).json({
+            error: 'Time slot already booked',
+            message: 'This time slot has been taken. Please choose another time.'
+          });
+        }
+        throw error; // Re-throw other errors
+      }
 
       const calendlyBaseLink = process.env.CALENDLY_BASE_LINK;
       if (!calendlyBaseLink) {
@@ -918,7 +1242,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Text-to-Speech endpoint using ElevenLabs
-  app.post("/api/tts", async (req, res) => {
+  app.post("/api/tts", ttsLimiter, async (req, res) => {
     try {
       const validatedData = ttsRequestSchema.parse(req.body);
       const { text, voiceId = "21m00Tcm4TlvDq8ikWAM" } = validatedData; // Default to Rachel voice
@@ -977,7 +1301,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // AssemblyAI Token endpoint - generates temporary tokens for streaming
-  app.post("/api/assemblyai/token", async (req, res) => {
+  app.post("/api/assemblyai/token", assemblyAITokenLimiter, async (req, res) => {
     try {
       if (!assemblyAIClient) {
         throw new Error("AssemblyAI API key not configured");
@@ -1158,6 +1482,52 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     // Generate TTS (single call - no fake streaming)
     const audioUrl = await generateTTS(parsedResponse.replyText);
+
+    // Auto-save booking to database when ready
+    if (parsedResponse.readyToBook && session.collectedData.name && session.collectedData.email && session.collectedData.meetingPreference) {
+      try {
+        // Parse meeting time from collected data
+        const meetingTime = new Date();
+        meetingTime.setDate(meetingTime.getDate() + 1); // Tomorrow
+
+        // Try to parse the time from meetingPreference
+        const timeMatch = session.collectedData.meetingPreference.match(/(\d+)\s*(am|pm)/i);
+        if (timeMatch) {
+          let hours = parseInt(timeMatch[1]);
+          const ampm = timeMatch[2].toLowerCase();
+          if (ampm === 'pm' && hours !== 12) hours += 12;
+          if (ampm === 'am' && hours === 12) hours = 0;
+          meetingTime.setHours(hours, 0, 0, 0);
+        } else {
+          meetingTime.setHours(14, 0, 0, 0); // Default to 2 PM
+        }
+
+        // Detect user timezone
+        const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+        // Save to database
+        const booking = await storage.createBooking({
+          name: session.collectedData.name,
+          email: session.collectedData.email,
+          meetingTime: meetingTime,
+          timezone: userTimezone
+        });
+
+        // Invalidate time slot cache
+        const dateKey = meetingTime.toISOString().split('T')[0];
+        invalidateTimeSlotsCache(dateKey);
+
+        console.log(`✅ AUTO-SAVED BOOKING: ${booking.id} for ${session.collectedData.name} at ${meetingTime} (${userTimezone})`);
+
+      } catch (error: any) {
+        // Check for double-booking
+        if (error.code === '23505' || error.message?.includes('unique')) {
+          console.error('❌ Double-booking prevented during auto-save');
+        } else {
+          console.error('❌ Failed to auto-save booking:', error);
+        }
+      }
+    }
 
     const finalStreamingResponse = {
       replyText: parsedResponse.replyText,
